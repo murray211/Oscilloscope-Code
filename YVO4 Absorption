@@ -1,0 +1,476 @@
+absorption_spectrum.py
+======================
+Build the final absorption spectrum from single-line oscilloscope scans:
+
+    x-axis : wavelength (nm)
+    y-axis : absorption coefficient alpha (cm^-1)   [right axis: cross-section, cm^2]
+    two continuous curves, one per polarization:
+        E parallel to c    (pi polarization)
+        E perpendicular c  (sigma polarization)
+
+EDIT ONLY THE "USER SETTINGS" BLOCK. The three things you type in:
+  1. MEASUREMENTS : one row per scan file -> file name, OSA wavelength, polarization
+  2. DARK_FILE    : the beam-blocked trace
+  3. SAMPLE_THICKNESS_MM and DOPANT_CONC_VALUE / DOPANT_CONC_UNIT
+
+WHAT THE SCRIPT DOES FOR EACH FILE
+----------------------------------
+  1. Load the trace (.csv or .xlsx) -> time and CH1 columns.
+  2. Remove the narrow spike (median filter), smooth the scope's step noise.
+  3. Subtract the dark level (beam-blocked mean).
+  4. Find the dip and fit a polynomial baseline I0(t) to the wings (or use a
+     reference trace if you give one).  Fresnel/surface losses cancel here
+     because I0 comes from the SAME trace.
+  5. T = V / I0 ;  alpha = -ln(T) / L
+  6. Convert time -> wavelength: the OSA wavelength is pinned to the dip centre
+     (or to t = 0), and the scan span sets the scale.
+Then every file of one polarization is merged onto a common fine wavelength grid
+to give one continuous curve per polarization.
+
+IMPORTANT ABOUT "CONTINUOUS" CURVES
+-----------------------------------
+You only measure small wavelength windows around each line. Between windows there
+is no data. The script draws those gaps as alpha = 0 (faint dotted underlay) so
+the curve is continuous. This is "not measured, assumed ~0", NOT a measurement.
+Set GAP_FILL = "none" to leave gaps empty.
+
+OUTPUTS (OUT_DIR)
+-----------------
+  spectrum.png            the main two-curve plot
+  spectrum_zoom.png       one panel per line (both polarizations) for detail
+  spectrum_composite.csv  wavelength, alpha_para, alpha_perp
+  line_results.csv        peak alpha, FWHM, area, peak cross-section per file
+
+Requires: numpy, pandas, scipy, matplotlib (+ openpyxl for .xlsx)
+"""
+
+import re
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.ndimage import median_filter, uniform_filter1d
+
+# =============================================================================
+# USER SETTINGS
+# =============================================================================
+
+DATA_DIR = r"C:\Users\murra\Downloads\QCORE Research\YVO4 Experiment"         # folder that holds the trace files
+OUT_DIR = "output_spectrum"
+SHOW_PLOTS = True
+
+# --- Sample -----------------------------------------------------------------
+SAMPLE_THICKNESS_MM = 1.0     # light path length through the sample, mm  <-- EDIT
+DOPANT_CONC_VALUE = 0.1       # dopant concentration                      <-- EDIT
+DOPANT_CONC_UNIT = "at%"      # "at%" (percent of host sites), "ppm", or "cm-3"
+# Number density of the sites the dopant replaces. For YVO4 (Y sites):
+# density ~4.2 g/cm^3, M = 203.84 g/mol -> ~1.24e22 cm^-3. Verify for your crystal.
+HOST_SITE_DENSITY_CM3 = 1.24e22
+
+# --- Dark trace (beam blocked, same scope settings, DC-coupled) --------------
+DARK_FILE = "Dark.csv"        # set to None to use DARK_LEVEL_V instead
+DARK_LEVEL_V = 0.0            # used only if DARK_FILE is None
+
+# --- Measurements: ONE ROW PER FILE ------------------------------------------
+#   file          : trace file name (in DATA_DIR)
+#   wavelength_nm : OSA reading for this scan (see "wl_at" below)
+#   pol           : "para"  = E parallel to c      (aliases: "pi", "E||c")
+#                   "perp"  = E perpendicular to c (aliases: "sigma", "E_perp_c")
+# Optional keys per row:
+#   ref              : file of a no-absorption reference trace (replaces baseline fit)
+#   span_nm          : scan span for this file (overrides SCAN_SPAN)
+#   wl_at            : "dip" (OSA value = dip centre) or "t0" (OSA value = the
+#                      wavelength at scope time t = 0; use this for weak/absent lines)
+#   dip_halfwidth_s  : excluded half-width around the dip for the baseline fit
+MEASUREMENTS = [
+    # dict(file="1528_785_para.csv",  wavelength_nm=1528.785, pol="para"),
+    # dict(file="1528_785_perp.csv",  wavelength_nm=1528.785, pol="perp"),
+    # dict(file="1529_254_para.csv",  wavelength_nm=1529.254, pol="para"),
+    # dict(file="1529_254_perp.csv",  wavelength_nm=1529.254, pol="perp",
+    #      wl_at="t0"),
+]
+
+# --- Wavelength axis ---------------------------------------------------------
+# Total wavelength (or frequency) range the laser sweeps across the WHOLE scope
+# window. Calibrate this (etalon, or OSA readings at both ends of the ramp).
+SCAN_SPAN = 0.10              # <-- EDIT
+SCAN_UNIT = "nm"              # "nm" or "GHz"
+WAVELENGTH_INCREASES_WITH_TIME = True
+WL_AT = "dip"                 # default meaning of the OSA wavelength: "dip" or "t0"
+
+# --- Plot --------------------------------------------------------------------
+LABEL_PARA = "π polarization (E ∥ c)"
+LABEL_PERP = "σ polarization (E ⊥ c)"
+COLOR_PARA = "tab:red"
+COLOR_PERP = "tab:blue"
+GAP_FILL = "zero"             # "zero" (draw gaps as 0, dotted) or "none"
+LOG_Y = False
+XLIM = None                   # e.g. (1527.5, 1537.0)
+SHOW_CROSS_SECTION_AXIS = True
+
+# --- Analysis tuning ---------------------------------------------------------
+DIP_HALFWIDTH_S = 0.00035     # seconds excluded around the dip in the baseline fit
+BASELINE_ORDER = 3
+SPIKE_MEDIAN_POINTS = 15
+SMOOTH_POINTS = 25
+MIN_T = 1e-4                  # transmission floor (limits alpha to -ln(MIN_T)/L)
+DIP_MIN_SNR = 3.0             # dip must be deeper than this x noise to count
+TIME_WINDOW_S = (-0.001, 0.001)   # only if a file has no time column
+MAX_GRID_POINTS = 3_000_000
+
+# =============================================================================
+# END OF USER SETTINGS
+# =============================================================================
+
+C_M_PER_S = 2.99792458e8
+PARA_NAMES = {"para", "parallel", "e||c", "e∥c", "pi", "π", "e_par_c", "epar"}
+PERP_NAMES = {"perp", "perpendicular", "e⊥c", "e_perp_c", "sigma", "σ", "eperp"}
+
+
+# ----------------------------------------------------------------------------
+# Small helpers
+# ----------------------------------------------------------------------------
+def norm_pol(s):
+    k = str(s).strip().lower().replace(" ", "")
+    if k in PARA_NAMES:
+        return "para"
+    if k in PERP_NAMES:
+        return "perp"
+    if k in ("alpha", "α"):
+        raise ValueError(
+            "'alpha' is ambiguous here: E parallel to c is pi, and alpha means "
+            "E perpendicular to c with k along c. Use 'para' (E || c) or "
+            "'perp' (E _|_ c).")
+    raise ValueError(f"Unknown polarization '{s}'. Use 'para' or 'perp'.")
+
+
+def load_table(path: Path):
+    if path.suffix.lower() in (".xlsx", ".xls"):
+        return pd.read_excel(path)
+    return pd.read_csv(path)
+
+
+def get_time_and_signal(df):
+    """Find time and CH1 columns (by name, else by position)."""
+    cols = {c: str(c).lower() for c in df.columns}
+    time_col = next((c for c, n in cols.items() if "time" in n), None)
+    sig_col = next((c for c, n in cols.items() if "ch1" in n), None)
+    if sig_col is None:
+        cand = [c for c in df.columns if c != time_col]
+        sig_col = cand[0] if time_col is not None else (
+            df.columns[1] if df.shape[1] >= 2 else df.columns[0])
+        if time_col is None and df.shape[1] >= 2:
+            time_col = df.columns[0]
+    v = df[sig_col].to_numpy(dtype=float)
+    if time_col is not None and time_col != sig_col:
+        t = df[time_col].to_numpy(dtype=float)
+    else:
+        t = np.linspace(TIME_WINDOW_S[0], TIME_WINDOW_S[1], len(v))
+    return t, v
+
+
+def resolve(fn):
+    p = Path(fn)
+    return p if p.is_absolute() else Path(DATA_DIR) / p
+
+
+def clean(v):
+    v = median_filter(v, size=SPIKE_MEDIAN_POINTS, mode="nearest")
+    return uniform_filter1d(v, size=SMOOTH_POINTS, mode="nearest")
+
+
+def span_in_nm(center_nm, span=None):
+    span = SCAN_SPAN if span is None else span
+    if SCAN_UNIT.lower() == "nm":
+        return span
+    if SCAN_UNIT.lower() == "ghz":
+        lam = center_nm * 1e-9
+        return lam ** 2 * (span * 1e9) / C_M_PER_S * 1e9
+    raise ValueError("SCAN_UNIT must be 'nm' or 'GHz'")
+
+
+def dopant_density_cm3():
+    u = DOPANT_CONC_UNIT.lower()
+    if u == "at%":
+        return DOPANT_CONC_VALUE / 100.0 * HOST_SITE_DENSITY_CM3
+    if u == "ppm":
+        return DOPANT_CONC_VALUE * 1e-6 * HOST_SITE_DENSITY_CM3
+    if u in ("cm-3", "cm^-3"):
+        return DOPANT_CONC_VALUE
+    raise ValueError("DOPANT_CONC_UNIT must be 'at%', 'ppm' or 'cm-3'")
+
+
+def detect_dip(t, v):
+    """Dip centre and depth, after removing the straight line between the ends."""
+    k = max(5, len(v) // 20)
+    x0, y0 = t[:k].mean(), v[:k].mean()
+    x1, y1 = t[-k:].mean(), v[-k:].mean()
+    line = y0 + (y1 - y0) * (t - x0) / (x1 - x0)
+    resid = v - line
+    i = int(np.argmin(resid))
+    return float(t[i]), float(-resid[i])
+
+
+def width_and_area(x, a):
+    """FWHM and area of the main peak (x ascending)."""
+    i = int(np.argmax(a))
+    half = a[i] / 2.0
+    lo = i
+    while lo > 0 and a[lo] > half:
+        lo -= 1
+    hi = i
+    while hi < len(a) - 1 and a[hi] > half:
+        hi += 1
+    integrate = getattr(np, "trapezoid", None) or np.trapz  # NumPy 2 compatibility
+    return abs(x[hi] - x[lo]), abs(float(integrate(np.clip(a, 0, None), x)))
+
+
+# ----------------------------------------------------------------------------
+# Per-file processing
+# ----------------------------------------------------------------------------
+def process_entry(entry, dark_v, L_cm, N_cm3):
+    path = resolve(entry["file"])
+    if not path.exists():
+        print(f"  ! file not found: {path}  (skipped)")
+        return None
+    pol = norm_pol(entry["pol"])
+    lam0 = float(entry["wavelength_nm"])
+
+    t, v_raw = get_time_and_signal(load_table(path))
+    v_c = clean(v_raw)
+    noise = float(np.std(v_raw - v_c))
+    v = v_c - dark_v
+    if v.min() <= 0:
+        print("  ! signal goes below the dark level: AC coupling, or dark "
+              "level too high? alpha will be unreliable")
+
+    t_dip, depth = detect_dip(t, v)
+    dip_found = depth > DIP_MIN_SNR * noise
+    hw = entry.get("dip_halfwidth_s", DIP_HALFWIDTH_S)
+    outside = (np.abs(t - t_dip) > hw) if dip_found else np.ones(len(t), bool)
+
+    # --- baseline I0(t)
+    if entry.get("ref"):
+        rpath = resolve(entry["ref"])
+        tr, vr = get_time_and_signal(load_table(rpath))
+        vr = clean(vr) - dark_v
+        if len(vr) != len(v) or not np.allclose(tr, t):
+            vr = np.interp(t, tr, vr)
+        scale = np.mean(v[outside]) / np.mean(vr[outside])   # match power at wings
+        I0 = vr * scale
+    else:
+        if outside.sum() < BASELINE_ORDER + 5:
+            raise RuntimeError(f"{path.name}: too few wing points for the baseline "
+                               f"fit; reduce dip_halfwidth_s")
+        ts = (t - t.mean()) / (t.max() - t.min())
+        I0 = np.polyval(np.polyfit(ts[outside], v[outside], BASELINE_ORDER), ts)
+
+    T = np.clip(v / np.where(I0 > 0, I0, np.nan), MIN_T, None)
+    T = np.nan_to_num(T, nan=1.0)
+    alpha = -np.log(T) / L_cm
+
+    # --- wavelength axis
+    wl_at = entry.get("wl_at", WL_AT)
+    if wl_at == "dip" and dip_found:
+        t_ref = t_dip
+    else:
+        t_ref = 0.0
+        if wl_at == "dip":
+            print("  ! no clear dip found: wavelength pinned to t = 0 instead")
+    sp = span_in_nm(lam0, entry.get("span_nm"))
+    sign = 1.0 if WAVELENGTH_INCREASES_WITH_TIME else -1.0
+    wl = lam0 + sign * (t - t_ref) * sp / (t[-1] - t[0])
+    order = np.argsort(wl)
+    wl, alpha = wl[order], alpha[order]
+
+    peak = float(alpha.max())
+    fwhm, area = width_and_area(wl, alpha) if dip_found else (np.nan, np.nan)
+    return dict(
+        file=path.name, pol=pol, osa_nm=lam0, wl=wl, alpha=alpha,
+        peak_alpha=peak, fwhm_nm=fwhm, area=area, dip_found=dip_found,
+        peak_sigma=peak / N_cm3 if N_cm3 else np.nan,
+        snr=depth / noise if noise > 0 else np.nan,
+        t=t, v=v, I0=I0, t_dip=t_dip, hw=hw,
+    )
+
+
+# ----------------------------------------------------------------------------
+# Composite curves
+# ----------------------------------------------------------------------------
+def make_grid(items):
+    lo = min(r["wl"].min() for r in items)
+    hi = max(r["wl"].max() for r in items)
+    step = min(np.median(np.diff(r["wl"])) for r in items)
+    step = max(step, (hi - lo) / MAX_GRID_POINTS)
+    return np.arange(lo, hi + step, step)
+
+
+def composite(items, grid):
+    s = np.zeros_like(grid)
+    c = np.zeros_like(grid)
+    for r in items:
+        a = np.interp(grid, r["wl"], r["alpha"], left=np.nan, right=np.nan)
+        m = ~np.isnan(a)
+        s[m] += a[m]
+        c[m] += 1
+    out = np.full_like(grid, np.nan)
+    out[c > 0] = s[c > 0] / c[c > 0]
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Plots
+# ----------------------------------------------------------------------------
+def plot_main(grid, curves, N_cm3, out_dir):
+    fig, ax = plt.subplots(figsize=(11, 5))
+    spec = [("para", LABEL_PARA, COLOR_PARA), ("perp", LABEL_PERP, COLOR_PERP)]
+    for key, label, color in spec:
+        a = curves.get(key)
+        if a is None:
+            continue
+        if GAP_FILL == "zero":
+            ax.plot(grid, np.where(np.isnan(a), 0.0, a), color=color, lw=0.8,
+                    ls=":", alpha=0.5)
+        ax.plot(grid, a, color=color, lw=1.2, label=label)
+    ax.set_xlabel("Wavelength (nm)")
+    ax.set_ylabel("Absorption coefficient (cm$^{-1}$)")
+    ax.set_title(f"Absorption spectrum  |  L = {SAMPLE_THICKNESS_MM:g} mm, "
+                 f"{DOPANT_CONC_VALUE:g} {DOPANT_CONC_UNIT}")
+    if LOG_Y:
+        ax.set_yscale("log")
+    if XLIM:
+        ax.set_xlim(*XLIM)
+    ax.legend()
+    if SHOW_CROSS_SECTION_AXIS and N_cm3:
+        sec = ax.secondary_yaxis("right", functions=(lambda a: a / N_cm3,
+                                                    lambda s: s * N_cm3))
+        sec.set_ylabel("Absorption cross-section (cm$^2$)")
+    fig.tight_layout()
+    fig.savefig(out_dir / "spectrum.png", dpi=170)
+    return fig
+
+
+def cluster_by_coverage(results):
+    """Group scans whose wavelength windows overlap (same line, both pols)."""
+    rs = sorted(results, key=lambda r: r["wl"].min())
+    groups, cur, cur_hi = [], [], None
+    for r in rs:
+        if cur and r["wl"].min() <= cur_hi:
+            cur.append(r)
+            cur_hi = max(cur_hi, r["wl"].max())
+        else:
+            if cur:
+                groups.append(cur)
+            cur, cur_hi = [r], r["wl"].max()
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def plot_zoom(results, out_dir):
+    groups = cluster_by_coverage(results)
+    n = len(groups)
+    ncols = min(3, n)
+    nrows = int(np.ceil(n / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.6 * ncols, 3.4 * nrows),
+                             squeeze=False)
+    for ax, g in zip(axes.ravel(), groups):
+        for r in g:
+            color = COLOR_PARA if r["pol"] == "para" else COLOR_PERP
+            label = LABEL_PARA if r["pol"] == "para" else LABEL_PERP
+            ax.plot(r["wl"], r["alpha"], color=color, lw=1, label=label)
+        ax.set_title(f"{np.mean([r['osa_nm'] for r in g]):.3f} nm", fontsize=10)
+        ax.set_xlabel("Wavelength (nm)")
+        ax.set_ylabel("α (cm$^{-1}$)")
+        ax.ticklabel_format(useOffset=False)
+        ax.tick_params(axis="x", labelrotation=20)
+    for ax in axes.ravel()[n:]:
+        ax.axis("off")
+    handles, labels = axes.ravel()[0].get_legend_handles_labels()
+    uniq = dict(zip(labels, handles))
+    fig.legend(uniq.values(), uniq.keys(), loc="upper right", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_dir / "spectrum_zoom.png", dpi=150)
+    return fig
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+def main():
+    if not MEASUREMENTS:
+        sys.exit("MEASUREMENTS is empty: add your files in the USER SETTINGS block.")
+    out_dir = Path(OUT_DIR)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    L_cm = SAMPLE_THICKNESS_MM / 10.0
+    N = dopant_density_cm3()
+    print(f"Thickness L = {L_cm:g} cm | dopant density N = {N:.3e} cm^-3")
+
+    if DARK_FILE:
+        _, dv = get_time_and_signal(load_table(resolve(DARK_FILE)))
+        dark_v = float(np.mean(dv))
+        print(f"Dark level from {DARK_FILE}: {dark_v:.5f} V "
+              f"(spread {np.std(dv)*1e3:.2f} mV)")
+    else:
+        dark_v = DARK_LEVEL_V
+        print(f"Dark level (manual): {dark_v:.5f} V")
+
+    results = []
+    for e in MEASUREMENTS:
+        print(f"Processing {e['file']}  [{e['pol']}]  {e['wavelength_nm']} nm")
+        r = process_entry(e, dark_v, L_cm, N)
+        if r is not None:
+            results.append(r)
+    if not results:
+        sys.exit("No usable files.")
+
+    grid = make_grid(results)
+    curves = {}
+    for key in ("para", "perp"):
+        items = [r for r in results if r["pol"] == key]
+        if items:
+            curves[key] = composite(items, grid)
+
+    # --- tables
+    pd.DataFrame({
+        "wavelength_nm": grid,
+        "alpha_para_cm-1": curves.get("para", np.full_like(grid, np.nan)),
+        "alpha_perp_cm-1": curves.get("perp", np.full_like(grid, np.nan)),
+    }).to_csv(out_dir / "spectrum_composite.csv", index=False)
+
+    tab = pd.DataFrame([{
+        "file": r["file"], "polarization": r["pol"],
+        "osa_wavelength_nm": r["osa_nm"],
+        "peak_alpha_cm-1": r["peak_alpha"],
+        "fwhm_nm": r["fwhm_nm"],
+        "integrated_alpha_cm-1_nm": r["area"],
+        "peak_cross_section_cm2": r["peak_sigma"],
+        "dip_found": r["dip_found"], "dip_SNR": r["snr"],
+    } for r in sorted(results, key=lambda r: (r["osa_nm"], r["pol"]))])
+    tab.to_csv(out_dir / "line_results.csv", index=False)
+    print("\n" + tab.round(4).to_string(index=False))
+
+    figs = [plot_main(grid, curves, N, out_dir), plot_zoom(results, out_dir)]
+    print(f"\nSaved to {out_dir.resolve()}")
+    if SHOW_PLOTS:
+        plt.show()
+
+
+# -----------------------------------------------------------------------------
+# NOTES
+# -----------------------------------------------------------------------------
+# * Overlapping windows of the same polarization are averaged on the common grid.
+# * alpha = -ln(T)/L is a bulk coefficient; surface (Fresnel) losses cancel
+#   because I0 is taken from the same trace (polynomial wings or reference).
+# * Peak alpha is capped at -ln(MIN_T)/L. If you hit that cap the sample is too
+#   thick/doped for this wavelength: use a thinner sample or detune.
+# * The cross-section axis is alpha / N. It is only as good as the concentration
+#   you entered (nominal doping values are often off by tens of percent).
+# * Zero-filled gaps are not data. See the note at the top of this file.
+# -----------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    main()
