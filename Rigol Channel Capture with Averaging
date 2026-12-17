@@ -1,0 +1,204 @@
+import argparse
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pyvisa
+import matplotlib.pyplot as plt
+
+# ---- USER SETTING: channels to capture (any of 1, 2, 3, 4) ----
+# Examples: [1, 2]   [1]   [2, 3]   [1, 2, 3, 4]
+CHANNELS = [1]
+
+# ---- USER SETTING: averaging ----
+# 1  = averaging OFF (normal acquisition)
+# N  = average N triggers on the scope (power of 2: 2, 4, 8, ... 65536)
+AVG_COUNT = 1
+AVG_TIMEOUT_S = 60   # max seconds to wait for the averaging to finish
+
+CHUNK = 250_000  # max points per :WAV:DATA? read in BYTE format
+DOWNLOADS = Path.home() / "Downloads" / "QCORE Research"
+
+
+def resolve_output(name):
+    """Put a bare filename in Downloads; leave full/relative paths with folders alone."""
+    p = Path(name).expanduser()
+    if p.parent == Path("."):
+        p = DOWNLOADS / p.name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def find_rigol(rm):
+    """Return the first VISA resource that identifies as Rigol."""
+    for res in rm.list_resources():
+        try:
+            inst = rm.open_resource(res, timeout=3000)
+            idn = inst.query("*IDN?")
+            inst.close()
+            if "RIGOL" in idn.upper():
+                print(f"Found: {idn.strip()}  @ {res}")
+                return res
+        except Exception:
+            continue
+    return None
+
+
+def is_power_of_two(n):
+    return n >= 2 and (n & (n - 1)) == 0
+
+
+def acquire(scope, avg_count, mode, timeout_s):
+    """Set up acquisition (normal or averaged) and leave the scope STOPPED
+    with the data ready to read."""
+    if avg_count > 1:
+        scope.write(":ACQ:TYPE AVER")
+        scope.write(f":ACQ:AVER {avg_count}")
+        print(f"Averaging ON: {avg_count} averages. Waiting for acquisition...")
+
+        # In average mode a single sequence collects N triggers, then stops.
+        scope.write(":SING")
+        t0 = time.time()
+        while True:
+            status = scope.query(":TRIG:STAT?").strip().upper()
+            if status == "STOP":
+                break
+            if time.time() - t0 > timeout_s:
+                print(f"WARNING: averaging not finished after {timeout_s}s "
+                      "(is the scope triggering?). Stopping and reading what's there.")
+                scope.write(":STOP")
+                break
+            time.sleep(0.2)
+        print(f"Averaging finished in {time.time() - t0:.1f}s")
+    else:
+        scope.write(":ACQ:TYPE NORM")
+        # RAW mode only works when the scope is stopped
+        if mode == "RAW":
+            scope.write(":STOP")
+
+
+def read_channel(scope, ch, mode):
+    """Read one channel and return (time_array, voltage_array)."""
+    scope.write(f":WAV:SOUR CHAN{ch}")
+    scope.write(f":WAV:MODE {mode}")
+    scope.write(":WAV:FORM BYTE")
+
+    # Preamble: format,type,points,count,xinc,xorigin,xref,yinc,yorigin,yref
+    pre = scope.query(":WAV:PRE?").strip().split(",")
+    n_points = int(float(pre[2]))
+    xinc, xorg, xref = float(pre[4]), float(pre[5]), float(pre[6])
+    yinc, yorg, yref = float(pre[7]), float(pre[8]), float(pre[9])
+
+    raw = []
+    start = 1
+    while start <= n_points:
+        stop = min(start + CHUNK - 1, n_points)
+        scope.write(f":WAV:STAR {start}")
+        scope.write(f":WAV:STOP {stop}")
+        data = scope.query_binary_values(
+            ":WAV:DATA?", datatype="B", container=np.array
+        )
+        raw.append(data)
+        start = stop + 1
+
+    raw = np.concatenate(raw).astype(np.float64)
+    volts = (raw - yorg - yref) * yinc
+    time_arr = (np.arange(len(raw)) - xref) * xinc + xorg
+    return time_arr, volts
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Capture channels from a Rigol DHO5104 scope")
+    ap.add_argument("--resource", help="VISA resource string (default: auto-detect)")
+    ap.add_argument("--mode", choices=["NORM", "RAW"], default="RAW",
+                    help="NORM = screen data (~1200 pts), RAW = full memory (scope is stopped)")
+    ap.add_argument("--avg", type=int, default=AVG_COUNT,
+                    help="Number of averages (1 = off, else power of 2 up to 65536). "
+                         f"Default: {AVG_COUNT}")
+    ap.add_argument("--avg-timeout", type=float, default=AVG_TIMEOUT_S,
+                    help=f"Seconds to wait for averaging to finish (default: {AVG_TIMEOUT_S})")
+    ap.add_argument("--csv", help="CSV file name (default: rigol_capture_<timestamp>.csv in Downloads)")
+    ap.add_argument("--png", help="Also save the plot to this image file (in Downloads)")
+    ap.add_argument("--no-show", action="store_true", help="Don't open the plot window")
+    args = ap.parse_args()
+
+    # Validate averaging setting
+    if args.avg < 1:
+        sys.exit("--avg must be 1 (off) or a power of 2 (2, 4, 8, ...).")
+    if args.avg > 1 and not is_power_of_two(args.avg):
+        sys.exit(f"--avg must be a power of 2 (got {args.avg}). Try 2, 4, 8, 16, 32, 64, 128 ...")
+
+    rm = pyvisa.ResourceManager()  # add "@py" for pyvisa-py: pyvisa.ResourceManager("@py")
+    resource = args.resource or find_rigol(rm)
+    if not resource:
+        sys.exit("No Rigol scope found. Pass --resource explicitly "
+                 "(e.g. TCPIP0::192.168.1.50::INSTR or USB0::0x1AB1::...::INSTR).")
+
+    scope = rm.open_resource(resource)
+    scope.timeout = 20_000
+    scope.chunk_size = 1024 * 1024
+    scope.read_termination = "\n"
+    scope.write_termination = "\n"
+
+    print("Connected to:", scope.query("*IDN?").strip())
+
+    # Set acquisition type / averaging and stop the scope with data ready
+    acquire(scope, args.avg, args.mode, args.avg_timeout)
+
+    results = {}
+    for ch in CHANNELS:
+        if scope.query(f":CHAN{ch}:DISP?").strip() not in ("1", "ON"):
+            print(f"CH{ch}: display off, skipping")
+            continue
+        print(f"CH{ch}: reading...", end=" ", flush=True)
+        t, v = read_channel(scope, ch, args.mode)
+        results[ch] = (t, v)
+        print(f"{len(v)} points")
+
+    # Restore the scope to normal acquisition and resume running
+    if args.avg > 1:
+        scope.write(":ACQ:TYPE NORM")
+    scope.write(":RUN")
+    scope.close()
+
+    if not results:
+        sys.exit("No channels were enabled on the scope.")
+
+    # ---- Save CSV to Downloads (channels share the same timebase) ----
+    csv_name = args.csv or f"1529.217.csv"
+    csv_path = resolve_output(csv_name)
+    first = next(iter(results.values()))[0]
+    cols = [first] + [results[ch][1] for ch in results]
+    header = "time_s," + ",".join(f"CH{ch}_V" for ch in results)
+    np.savetxt(csv_path, np.column_stack(cols), delimiter=",",
+               header=header, comments="")
+    print("Saved", csv_path)
+
+    # ---- Plot: one stacked subplot per channel, shared time axis ----
+    colors = {1: "gold", 2: "deepskyblue", 3: "magenta", 4: "limegreen"}
+    fig, axes = plt.subplots(len(results), 1, sharex=True,
+                             figsize=(11, 2.2 * len(results) + 1))
+    axes = np.atleast_1d(axes)
+    for ax, (ch, (t, v)) in zip(axes, results.items()):
+        ax.plot(t, v, color=colors[ch], linewidth=0.8)
+        ax.set_ylabel(f"CH{ch} (V)")
+        ax.grid(True, alpha=0.3)
+    axes[-1].set_xlabel("Time (s)")
+    title = "Rigol Oscilloscope Capture"
+    if args.avg > 1:
+        title += f" ({args.avg}x average)"
+    fig.suptitle(title)
+    fig.tight_layout()
+
+    if args.png:
+        png_path = resolve_output(args.png)
+        fig.savefig(png_path, dpi=150)
+        print("Saved", png_path)
+    if not args.no_show:
+        plt.show()
+
+
+if __name__ == "__main__":
+    main()
