@@ -1,245 +1,485 @@
 #!/usr/bin/env python3
 """
-Laser span calibration from two absorption lines (scope capture in Excel).
+absorption_analysis.py
+======================
+Turn oscilloscope traces (one file per absorption line) into an
+absorption-coefficient spectrum:   alpha (cm^-1)  vs  wavelength (nm).
 
-Reads the frequency-reference scope trace (laser scanned across two absorption
-lines in YVO4), subtracts the dark trace (beam blocked), fits the two dips,
-and uses their known spacing as a frequency ruler to convert the time axis
-into relative frequency (GHz) and wavelength (nm).
+WHAT YOUR DATA LOOKS LIKE (from your example trace)
+---------------------------------------------------
+* The scope records time and CH1 (detector voltage) while the laser is
+  scanned with a linear ramp, so TIME ON THE SCOPE MAPS LINEARLY TO WAVELENGTH.
+* Each file holds ONE absorption line (a dip in CH1).
+* The laser wavelength is read from the optical spectrum analyzer (OSA) and is
+  encoded in the file name, e.g.  1528_785.csv  ->  1528.785 nm.
 
-Assumption: laser frequency is linear in time over the scan. Two points cannot
-reveal nonlinearity; use a third reference (etalon / wavemeter) to check.
+WHAT THE SCRIPT DOES, PER FILE
+------------------------------
+ 1. Load the file (.csv / .xlsx / .xls) and find the time and CH1 columns.
+ 2. Parse the OSA wavelength from the file name.
+ 3. Remove the sharp spike at the bottom of the dip (median filter), then
+    smooth the quantization noise (moving average).
+ 3b. AC-COUPLING WORKAROUND: if the file is listed in I0_ABS_V, restore the
+    lost DC level by shifting the trace so a flat, unabsorbed "anchor" region
+    sits at the true DC voltage you measured.
+ 4. Subtract the DARK LEVEL (detector reading with the beam blocked), because
+    your raw trace goes negative, which is a DC offset, not "negative light".
+ 5. Locate the dip centre.
+ 6. Fit a polynomial to the trace OUTSIDE the dip -> sloped baseline I0
+    (laser power changes during the scan, so I0 is not constant).
+ 7. Transmission  T = V / I0
+ 8. Absorption coefficient  alpha = -ln(T) / L      (L = sample thickness, cm)
+ 9. Convert time to wavelength: the dip centre is pinned to the OSA wavelength
+    and the rest of the axis is scaled by the scan span you give.
 
-Requires: numpy pandas scipy openpyxl matplotlib
+OUTPUTS (in OUT_DIR)
+--------------------
+ * results.csv                  peak alpha, FWHM, integrated alpha, etc. per line
+ * diagnostic_<file>.png        baseline fit check + alpha curve for each file
+ * all_lines_absolute.png       all lines on one absolute-wavelength axis
+ * all_lines_detuning.png       all lines overlaid vs detuning from line centre
+ * peak_alpha_summary.png       peak alpha vs OSA wavelength (6 points)
+
+USAGE
+-----
+    python absorption_analysis.py                 # uses DATA_DIR below
+    python absorption_analysis.py path/to/folder  # override the data folder
+
+Requires: numpy, pandas, scipy, matplotlib  (+ openpyxl for .xlsx files)
+    pip install numpy pandas scipy matplotlib openpyxl
 """
-import argparse
+
+import re
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import curve_fit
-from scipy.signal import find_peaks, savgol_filter
+import matplotlib.pyplot as plt
+from scipy.ndimage import median_filter, uniform_filter1d
 
 # =============================================================================
-#                         >>>  USER SETTINGS  <<<
-#            Edit this block, or override with command-line options.
+# USER SETTINGS  -- edit this block, leave the rest alone
 # =============================================================================
 
-# --- 1) FREQUENCY REFERENCE FILE -------------------------------------------
-#     Excel file of the scope capture with the laser scanning across the
-#     two absorption lines (beam ON, through the YVO4 crystal).
-REFERENCE_FILE = "frequency_reference.xlsx"
+DATA_DIR = "."          # folder containing your trace files
+OUT_DIR = "output"      # results and plots are written here
+SHOW_PLOTS = True       # False = only save PNGs, don't open windows
 
-# --- 2) DARK TRACE FILE ------------------------------------------------------
-#     Excel file captured with the BEAM BLOCKED, same scope settings
-#     (timebase, vertical scale, trigger) as the reference file.
-#     Set to None to skip dark subtraction.
-DARK_FILE = "dark_trace.xlsx"
+# --- Sample / detector ------------------------------------------------------
+THICKNESS_CM = 0.1      # sample thickness L in cm   <-- YOUR VALUE (required)
 
-# --- Excel layout (0-based column numbers; same layout used for both files) ---
-SHEET = 0            # sheet index or name
-TIME_COL = 0         # column with time
-SIGNAL_COL = 1       # column with detector signal
+# Dark level = CH1 reading with the beam BLOCKED, same scope settings.
+# Option A (preferred): give a trace file, its mean CH1 is used.
+# Option B: give a number in volts.
+# NOTE: this matters a lot. Your signal is only ~0.1 V and goes negative, so a
+# wrong dark level changes alpha dramatically. Measure it.
+DARK_FILE = None        # e.g. "dark.csv"  (this file is skipped as a line file)
+DARK_LEVEL_V = -0.10    # used only if DARK_FILE is None   <-- MEASURE THIS
 
-# --- Known absorption lines ----------------------------------------------------
-LINE_WAVELENGTHS_NM = (1528.207, 1528.217)
+# --- AC-coupling workaround (TEMPORARY: remove once you retake data in DC) ---
+# An AC-coupled scope strips the DC level, so the true detector voltage is lost.
+# To restore it, give the TRUE unabsorbed level of each line, measured DC-coupled
+# with the beam on and the laser away from the line (raw scope reading, NOT dark
+# subtracted; the script subtracts the dark level itself). Key = file name.
+#   I0_ABS_V = {"1529.254.csv": 0.172, "1530.100.csv": 0.165}
+# The script then shifts the AC trace so that its "anchor" region (a flat, truly
+# unabsorbed part of the trace) sits at that level.
+# IMPORTANT: DARK_LEVEL_V / DARK_FILE must be a DC-coupled dark reading too,
+# because I0_ABS_V includes the detector's DC zero offset.
+# Files NOT listed here are analyzed as-is (and will be wrong if AC-coupled).
+I0_ABS_V = {
+}
+# Anchor region in seconds (t_start, t_end). None = first 10% of the trace.
+# Pick a stretch where the trace is flat and clearly outside the line.
+ANCHOR_WINDOW_S = None
+ANCHOR_OVERRIDE_S = {
+    # "1529.254.csv": (-0.0010, -0.0006),
+}
+# Baseline model:
+#   "poly": polynomial fit to the wings (needs clean wings on BOTH sides)
+#   "flat": constant I0 = I0_ABS_V - dark. Use when the dip fills the window or a
+#           wing is missing (like 1529.254), and laser power is ~constant in a scan.
+BASELINE_MODE = "poly"
 
-# --- Fit options -----------------------------------------------------------------
-LINE_SHAPE = "lorentzian"   # "lorentzian" or "gaussian"
-FIRST_DIP = "short"         # which wavelength appears FIRST in time: "short" or "long"
-                            # "short" = 1528.207 nm line first (wavelength rising)
+# --- Wavelength axis --------------------------------------------------------
+# Total wavelength (or frequency) range the laser sweeps across the WHOLE scope
+# window. Get it from the laser ramp amplitude x tuning coefficient, or by
+# scanning two lines of known wavelength and comparing their separation in time.
+SCAN_SPAN = 0.10        # <-- YOUR VALUE
+SCAN_UNIT = "nm"        # "nm" or "GHz"
+WAVELENGTH_INCREASES_WITH_TIME = True   # flip to False if it decreases
+
+# If a file name does not contain the wavelength, or you want to override it:
+WAVELENGTH_OVERRIDES = {
+    # "myfile.csv": 1528.785,
+}
+
+# --- Analysis tuning --------------------------------------------------------
+# Half-width (seconds) of the region around the dip that is EXCLUDED when
+# fitting the baseline. In your example the dip spans about 0.25 to 0.62 ms,
+# so +/-0.35 ms around its centre is a sensible start. Check the diagnostic
+# plot: the shaded region should cover the whole dip, but not much more.
+DIP_HALFWIDTH_S = 0.00035
+BASELINE_ORDER = 3          # polynomial order of the baseline fit
+SPIKE_MEDIAN_POINTS = 15    # median filter width to remove the sharp spike
+SMOOTH_POINTS = 25          # moving-average width (scope steps are ~3 mV)
+MIN_T = 1e-4                # transmission is clipped here to avoid log(0)
+
+# Used only if a file has no time column (CH1 only). Set to your scope window.
+TIME_WINDOW_S = (-0.001, 0.001)
+
+# Optional manual dip centre (seconds) per file if auto-detection fails.
+DIP_CENTER_OVERRIDE_S = {
+    # "1528_785.csv": 0.00042,
+}
 
 # =============================================================================
+# END OF USER SETTINGS
+# =============================================================================
 
-C = 299_792_458.0  # m/s
-
-
-# ----------------------------------------------------------------------------
-# Loading
-# ----------------------------------------------------------------------------
-def load_scope_excel(path, sheet, time_col, sig_col):
-    """Read sheet with no header assumptions; keep only numeric rows
-    (scope exports often have metadata rows on top)."""
-    try:
-        df = pd.read_excel(path, sheet_name=sheet, header=None)
-    except FileNotFoundError:
-        sys.exit(f"File not found: {path}\n"
-                 f"Set REFERENCE_FILE / DARK_FILE at the top of the script "
-                 f"or pass the paths on the command line.")
-    sub = df.iloc[:, [time_col, sig_col]].apply(pd.to_numeric, errors="coerce").dropna()
-    if len(sub) < 50:
-        sys.exit(f"{path}: only {len(sub)} numeric rows found in columns "
-                 f"{time_col},{sig_col}. Check column / sheet settings.")
-    t = sub.iloc[:, 0].to_numpy(float)
-    v = sub.iloc[:, 1].to_numpy(float)
-    order = np.argsort(t)
-    return t[order], v[order]
-
-
-def subtract_dark(t, v, dark_path, sheet, time_col, sig_col):
-    """Subtract the beam-blocked trace, interpolated onto the reference time axis."""
-    td, vd = load_scope_excel(dark_path, sheet, time_col, sig_col)
-    if td.min() > t.min() or td.max() < t.max():
-        print(f"WARNING: dark trace time range ({td.min():.6g}..{td.max():.6g}) does "
-              f"not fully cover the reference ({t.min():.6g}..{t.max():.6g}); "
-              f"edge values are held constant.")
-    dark = np.interp(t, td, vd)
-    print(f"Dark trace            : mean {vd.mean():.5g}, std {vd.std():.3g} "
-          f"({len(td)} pts) from {dark_path}")
-    if abs(vd.mean()) > 0.5 * np.ptp(v):
-        print("WARNING: dark level is large compared with the signal swing. "
-              "Check that the same scope settings were used for both captures.")
-    return v - dark, dark
+C_M_PER_S = 2.99792458e8
 
 
 # ----------------------------------------------------------------------------
-# Line models: linear baseline minus two dips
+# Loading helpers
 # ----------------------------------------------------------------------------
-def lorentz(t, a, t0, w):
-    return a * w**2 / ((t - t0) ** 2 + w**2)       # w = HWHM
+def load_table(path: Path) -> pd.DataFrame:
+    """Read CSV or Excel into a DataFrame."""
+    if path.suffix.lower() in (".xlsx", ".xls"):
+        return pd.read_excel(path)
+    return pd.read_csv(path)
 
 
-def gauss(t, a, t0, w):
-    return a * np.exp(-((t - t0) ** 2) / (2 * (w / 1.17741) ** 2))  # w = HWHM
+def get_time_and_signal(df: pd.DataFrame):
+    """
+    Find the time and CH1 columns.
+    Looks for 'time' and 'ch1' in the column names; falls back to column
+    positions. If only one column exists it is CH1 and time is synthesized
+    from TIME_WINDOW_S.
+    """
+    cols = {c: str(c).lower() for c in df.columns}
+    time_col = next((c for c, n in cols.items() if "time" in n), None)
+    sig_col = next((c for c, n in cols.items() if "ch1" in n), None)
+
+    if sig_col is None:  # fallback: first non-time numeric column
+        candidates = [c for c in df.columns if c != time_col]
+        sig_col = candidates[0] if time_col is not None else (
+            df.columns[1] if df.shape[1] >= 2 else df.columns[0])
+        if time_col is None and df.shape[1] >= 2:
+            time_col = df.columns[0]
+
+    v = df[sig_col].to_numpy(dtype=float)
+    if time_col is not None and time_col != sig_col:
+        t = df[time_col].to_numpy(dtype=float)
+    else:
+        t = np.linspace(TIME_WINDOW_S[0], TIME_WINDOW_S[1], len(v))
+    return t, v
 
 
-def make_model(shape):
-    f = lorentz if shape == "lorentzian" else gauss
+def parse_wavelength(path: Path):
+    """
+    Pull the OSA wavelength out of the file name.
+      1528_785.csv -> 1528.785      1528.785.csv -> 1528.785
+      YVO_1528_785_run2.csv -> 1528.785
+    Returns None if no 4-digit.fraction pattern is found.
+    """
+    if path.name in WAVELENGTH_OVERRIDES:
+        return float(WAVELENGTH_OVERRIDES[path.name])
+    m = re.search(r"(\d{3,4})[_.](\d{1,4})(?!\d)", path.stem)
+    if not m:
+        return None
+    return float(f"{m.group(1)}.{m.group(2)}")
 
-    def model(t, b0, b1, a1, t1, w1, a2, t2, w2):
-        return b0 + b1 * (t - t.mean()) - f(t, a1, t1, w1) - f(t, a2, t2, w2)
 
-    return model
+def scan_span_in_nm(center_nm: float) -> float:
+    """Convert SCAN_SPAN to nm (handles GHz using d_lambda = lambda^2 d_nu / c)."""
+    if SCAN_UNIT.lower() == "nm":
+        return SCAN_SPAN
+    if SCAN_UNIT.lower() == "ghz":
+        lam = center_nm * 1e-9
+        return lam ** 2 * (SCAN_SPAN * 1e9) / C_M_PER_S * 1e9
+    raise ValueError("SCAN_UNIT must be 'nm' or 'GHz'")
 
 
-def find_two_dips(t, v):
+# ----------------------------------------------------------------------------
+# Analysis helpers
+# ----------------------------------------------------------------------------
+def clean_signal(v: np.ndarray) -> np.ndarray:
+    """Median filter (kills the narrow spike) then moving average (kills steps)."""
+    v = median_filter(v, size=SPIKE_MEDIAN_POINTS, mode="nearest")
+    return uniform_filter1d(v, size=SMOOTH_POINTS, mode="nearest")
+
+
+def find_dip_center(t: np.ndarray, v: np.ndarray) -> float:
+    """
+    Find the dip centre robustly even when the baseline slopes.
+    Subtract a straight line drawn between the two ends of the trace, then take
+    the minimum. (A plain argmin would grab the low left edge of a sloped trace.)
+    """
     n = len(v)
-    win = max(5, (n // 200) | 1)
-    vs = savgol_filter(v, win, 2)
-    base = np.polyval(np.polyfit(t, vs, 1), t)
-    depth = base - vs
-    peaks, props = find_peaks(depth, prominence=0.05 * np.ptp(depth))
-    if len(peaks) < 2:
-        sys.exit("Could not find two absorption dips. Check the data, "
-                 "or lower the prominence threshold in find_two_dips().")
-    best = peaks[np.argsort(props["prominences"])[-2:]]
-    return np.sort(best), vs, depth
+    k = max(5, n // 20)
+    x0, y0 = t[:k].mean(), v[:k].mean()
+    x1, y1 = t[-k:].mean(), v[-k:].mean()
+    line = y0 + (y1 - y0) * (t - x0) / (x1 - x0)
+    return float(t[np.argmin(v - line)])
 
 
-def fit_lines(t, v, shape):
-    idx, vs, depth = find_two_dips(t, v)
-    sep = t[idx[1]] - t[idx[0]]
-    w0 = max(sep / 10, np.median(np.diff(t)) * 3)
-    p0 = [np.median(v), 0.0,
-          depth[idx[0]], t[idx[0]], w0,
-          depth[idx[1]], t[idx[1]], w0]
-    lo = [-np.inf, -np.inf, 0, t.min(), 0, 0, t.min(), 0]
-    hi = [np.inf, np.inf, np.inf, t.max(), np.ptp(t), np.inf, t.max(), np.ptp(t)]
-    model = make_model(shape)
-    popt, pcov = curve_fit(model, t, v, p0=p0, bounds=(lo, hi), maxfev=20000)
-    return model, popt, np.sqrt(np.diag(pcov))
+def fit_baseline(t, v, t_dip):
+    """Polynomial fit to the points outside the dip window -> I0(t)."""
+    outside = np.abs(t - t_dip) > DIP_HALFWIDTH_S
+    if outside.sum() < BASELINE_ORDER + 5:
+        raise RuntimeError(
+            "Too few points outside the dip to fit a baseline. "
+            "Reduce DIP_HALFWIDTH_S.")
+    # center/scale time for a numerically stable polynomial fit
+    ts = (t - t.mean()) / (t.max() - t.min())
+    coef = np.polyfit(ts[outside], v[outside], BASELINE_ORDER)
+    return np.polyval(coef, ts), outside
+
+
+def fwhm_and_area(x, alpha):
+    """
+    FWHM of the main peak (contiguous region above half maximum around the
+    peak) and the integrated absorption (cm^-1 * nm) over that region's extent.
+    """
+    i_pk = int(np.argmax(alpha))
+    half = alpha[i_pk] / 2.0
+    lo = i_pk
+    while lo > 0 and alpha[lo] > half:
+        lo -= 1
+    hi = i_pk
+    while hi < len(alpha) - 1 and alpha[hi] > half:
+        hi += 1
+    fwhm = abs(x[hi] - x[lo])
+    integrate = getattr(np, "trapezoid", None) or np.trapz  # NumPy 2 renamed trapz
+    area = float(integrate(np.clip(alpha, 0, None), x))
+    return fwhm, abs(area)
+
+
+def analyze_file(path: Path, dark_v: float):
+    df = load_table(path)
+    t, v_raw = get_time_and_signal(df)
+
+    lam0 = parse_wavelength(path)
+    if lam0 is None:
+        print(f"  ! skipping {path.name}: no wavelength in file name "
+              f"(add it to WAVELENGTH_OVERRIDES)")
+        return None
+
+    v_clean = clean_signal(v_raw)                     # step 3
+
+    # AC-coupling workaround: restore the lost DC level using I0_ABS_V
+    offset, anchor = 0.0, None
+    if path.name in I0_ABS_V:
+        win = ANCHOR_OVERRIDE_S.get(path.name, ANCHOR_WINDOW_S)
+        if win is None:
+            sel = np.arange(len(t)) < max(10, len(t) // 10)
+        else:
+            sel = (t >= win[0]) & (t <= win[1])
+        if sel.sum() < 5:
+            raise RuntimeError(f"{path.name}: anchor window has too few points")
+        offset = I0_ABS_V[path.name] - float(np.mean(v_clean[sel]))
+        anchor = (float(t[sel][0]), float(t[sel][-1]))
+        print(f"  AC offset restored: {offset:+.4f} V "
+              f"(anchor {anchor[0]*1e3:.2f} to {anchor[1]*1e3:.2f} ms)")
+    else:
+        print("  ! no I0_ABS_V for this file: if the scope was AC-coupled, "
+              "alpha will be wrong")
+
+    v = v_clean + offset - dark_v                     # step 4
+    t_dip = DIP_CENTER_OVERRIDE_S.get(path.name, find_dip_center(t, v))  # 5
+    if BASELINE_MODE == "flat":                       # 6
+        if path.name not in I0_ABS_V:
+            raise RuntimeError(f"{path.name}: BASELINE_MODE='flat' needs I0_ABS_V")
+        I0 = np.full_like(v, I0_ABS_V[path.name] - dark_v)
+        outside = np.abs(t - t_dip) > DIP_HALFWIDTH_S
+    else:
+        I0, outside = fit_baseline(t, v, t_dip)
+    if v.min() <= 0:
+        print("  ! corrected signal goes below the dark level: I0_ABS_V is too "
+              "small, or the anchor region is not really unabsorbed")
+
+    if np.any(I0 <= 0):
+        print(f"  ! {path.name}: baseline is <= 0 somewhere -> dark level is "
+              f"probably too high. Check DARK_LEVEL_V / DARK_FILE.")
+
+    T = np.clip(v / np.where(I0 > 0, I0, np.nan), MIN_T, None)   # 7
+    T = np.nan_to_num(T, nan=1.0)
+    alpha = -np.log(T) / THICKNESS_CM                 # 8
+
+    span_nm = scan_span_in_nm(lam0)
+    sign = 1.0 if WAVELENGTH_INCREASES_WITH_TIME else -1.0
+    detune = sign * (t - t_dip) * span_nm / (t[-1] - t[0])   # 9
+    wl = lam0 + detune
+
+    order = np.argsort(wl)                            # keep x ascending
+    wl, detune, alpha, T = wl[order], detune[order], alpha[order], T[order]
+    fwhm, area = fwhm_and_area(wl, alpha)
+
+    return dict(
+        name=path.name, osa_nm=lam0, t=t, v_raw=v_raw, v=v, I0=I0,
+        outside=outside, t_dip=t_dip, offset=offset, anchor=anchor, wl=wl, detune=detune, alpha=alpha, T=T,
+        peak_alpha=float(alpha.max()), T_min=float(T.min()),
+        fwhm_nm=fwhm, integrated=area,
+    )
+
+
+# ----------------------------------------------------------------------------
+# Plotting
+# ----------------------------------------------------------------------------
+def plot_diagnostic(r, out_dir: Path):
+    """Left: signal + baseline (check the fit!). Right: alpha vs wavelength."""
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(12, 4))
+    a1.plot(r["t"] * 1e3, r["v_raw"], color="gold", lw=0.6, label="raw CH1")
+    a1.plot(r["t"] * 1e3, r["v"], color="k", lw=1, label="cleaned, dark-subtracted")
+    a1.plot(r["t"] * 1e3, r["I0"], "r--", lw=1.2, label="baseline I0")
+    a1.axvspan((r["t_dip"] - DIP_HALFWIDTH_S) * 1e3,
+               (r["t_dip"] + DIP_HALFWIDTH_S) * 1e3,
+               color="gray", alpha=0.2, label="excluded from fit")
+    if r["anchor"] is not None:
+        a1.axvspan(r["anchor"][0] * 1e3, r["anchor"][1] * 1e3,
+                   color="green", alpha=0.2, label="anchor (unabsorbed)")
+    a1.set_xlabel("Time (ms)")
+    a1.set_ylabel("CH1 (V)")
+    a1.set_title(f"{r['name']}: baseline check")
+    a1.legend(fontsize=8)
+
+    a2.plot(r["wl"], r["alpha"], color="C0")
+    a2.set_xlabel("Wavelength (nm)")
+    a2.set_ylabel("Absorption coefficient (cm$^{-1}$)")
+    a2.set_title(f"{r['osa_nm']:.3f} nm  |  peak = {r['peak_alpha']:.2f} cm$^{{-1}}$")
+    fig.tight_layout()
+    fig.savefig(out_dir / f"diagnostic_{Path(r['name']).stem}.png", dpi=150)
+    return fig
+
+
+def plot_combined(results, out_dir: Path):
+    # (a) absolute wavelength axis
+    fig1, ax = plt.subplots(figsize=(9, 4.5))
+    for r in results:
+        ax.plot(r["wl"], r["alpha"], label=f"{r['osa_nm']:.3f} nm")
+    ax.set_xlabel("Wavelength (nm)")
+    ax.set_ylabel("Absorption coefficient (cm$^{-1}$)")
+    ax.set_title("Absorption spectrum")
+    ax.legend(fontsize=8)
+    fig1.tight_layout()
+    fig1.savefig(out_dir / "all_lines_absolute.png", dpi=150)
+
+    # (b) overlay vs detuning: compares line shapes/strengths directly
+    fig2, ax = plt.subplots(figsize=(9, 4.5))
+    for r in results:
+        ax.plot(r["detune"], r["alpha"], label=f"{r['osa_nm']:.3f} nm")
+    ax.set_xlabel("Detuning from line centre (nm)")
+    ax.set_ylabel("Absorption coefficient (cm$^{-1}$)")
+    ax.set_title("Line shapes overlaid")
+    ax.legend(fontsize=8)
+    fig2.tight_layout()
+    fig2.savefig(out_dir / "all_lines_detuning.png", dpi=150)
+
+    # (c) one number per line: peak alpha vs OSA wavelength
+    fig3, ax = plt.subplots(figsize=(9, 4.5))
+    x = [r["osa_nm"] for r in results]
+    y = [r["peak_alpha"] for r in results]
+    ax.stem(x, y, basefmt=" ")
+    ax.plot(x, y, "o-", alpha=0.4)
+    ax.set_xlabel("Wavelength (nm)")
+    ax.set_ylabel("Peak absorption coefficient (cm$^{-1}$)")
+    ax.set_title("Peak absorption of each line")
+    fig3.tight_layout()
+    fig3.savefig(out_dir / "peak_alpha_summary.png", dpi=150)
+    return [fig1, fig2, fig3]
 
 
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
 def main():
-    ap = argparse.ArgumentParser(description="Laser span calibration. Defaults come "
-                                 "from the USER SETTINGS block at the top of the script.")
-    ap.add_argument("reference", nargs="?", default=REFERENCE_FILE,
-                    help=f"frequency reference Excel file (default: {REFERENCE_FILE})")
-    ap.add_argument("--dark", default=DARK_FILE,
-                    help="dark trace (beam blocked) Excel file; use 'none' to skip")
-    ap.add_argument("--sheet", default=SHEET)
-    ap.add_argument("--time-col", type=int, default=TIME_COL)
-    ap.add_argument("--sig-col", type=int, default=SIGNAL_COL)
-    ap.add_argument("--lines", type=float, nargs=2, default=list(LINE_WAVELENGTHS_NM),
-                    metavar=("NM1", "NM2"))
-    ap.add_argument("--shape", choices=["lorentzian", "gaussian"], default=LINE_SHAPE)
-    ap.add_argument("--first-dip", choices=["short", "long"], default=FIRST_DIP)
-    ap.add_argument("--plot", action="store_true", help="save a plot PNG")
-    ap.add_argument("--out", default="calibrated_scan.csv")
-    args = ap.parse_args()
+    data_dir = Path(sys.argv[1] if len(sys.argv) > 1 else DATA_DIR)
+    out_dir = Path(OUT_DIR)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    sheet = int(args.sheet) if str(args.sheet).isdigit() else args.sheet
-    dark_path = None if (args.dark is None or str(args.dark).lower() == "none") else args.dark
-
-    t, v_raw = load_scope_excel(args.reference, sheet, args.time_col, args.sig_col)
-    print("=" * 60)
-    print(f"Reference file        : {args.reference}")
-    if dark_path:
-        v, dark = subtract_dark(t, v_raw, dark_path, sheet, args.time_col, args.sig_col)
+    # Dark level
+    skip = set()
+    if DARK_FILE:
+        dark_path = Path(DARK_FILE)
+        if not dark_path.is_absolute():
+            dark_path = data_dir / dark_path
+        _, dark_trace = get_time_and_signal(load_table(dark_path))
+        dark_v = float(np.mean(dark_trace))
+        skip.add(dark_path.name)
+        print(f"Dark level from {dark_path.name}: {dark_v:.5f} V")
     else:
-        print("Dark trace            : none (no subtraction)")
-        v, dark = v_raw, np.zeros_like(v_raw)
+        dark_v = DARK_LEVEL_V
+        print(f"Dark level (manual): {dark_v:.5f} V")
 
-    model, p, e = fit_lines(t, v, args.shape)
-    _, _, a1, t1, w1, a2, t2, w2 = p
-    t1_err, t2_err = e[3], e[6]
+    files = sorted(p for ext in ("*.csv", "*.xlsx", "*.xls")
+                   for p in data_dir.glob(ext) if p.name not in skip
+                   and p.name != "results.csv")
+    if not files:
+        sys.exit(f"No data files found in {data_dir.resolve()}")
 
-    lam_s, lam_l = sorted(args.lines)
-    nu_s, nu_l = C / (lam_s * 1e-9), C / (lam_l * 1e-9)
-    dnu = nu_s - nu_l
-    dnu_unc = C * (0.5e-3 * 1e-9) * np.sqrt(2) / ((lam_s * 1e-9) ** 2)
+    results = []
+    for p in files:
+        print(f"Processing {p.name}")
+        r = analyze_file(p, dark_v)
+        if r is not None:
+            results.append(r)
+    if not results:
+        sys.exit("No usable files (check that names contain the wavelength).")
 
-    dt = abs(t2 - t1)
-    rate = dnu / dt
-    span_hz = rate * np.ptp(t)
+    results.sort(key=lambda r: r["osa_nm"])
 
-    if args.first_dip == "short":
-        sign, lam_ref, nu_ref = -1.0, lam_s, nu_s
-    else:
-        sign, lam_ref, nu_ref = +1.0, lam_l, nu_l
-    t_ref = min(t1, t2)
-    nu_axis = nu_ref + sign * rate * (t - t_ref)
-    lam_axis = C / nu_axis * 1e9
-    rel_ghz = (nu_axis - nu_ref) / 1e9
+    # Summary table
+    table = pd.DataFrame([{
+        "file": r["name"],
+        "osa_wavelength_nm": r["osa_nm"],
+        "peak_alpha_cm-1": r["peak_alpha"],
+        "min_transmission": r["T_min"],
+        "fwhm_nm": r["fwhm_nm"],
+        "integrated_alpha_cm-1_nm": r["integrated"],
+        "dip_center_time_s": r["t_dip"],
+        "ac_offset_V": r["offset"],
+    } for r in results])
+    table.to_csv(out_dir / "results.csv", index=False)
+    print("\n" + table.to_string(index=False))
 
-    print(f"Points loaded         : {len(t)}")
-    print(f"Time range            : {t.min():.6g} .. {t.max():.6g}  (span {np.ptp(t):.6g})")
-    print(f"Line shape            : {args.shape}")
-    print(f"Dip 1 centre / HWHM   : {t1:.6g} +/- {t1_err:.2g} / {w1:.4g}")
-    print(f"Dip 2 centre / HWHM   : {t2:.6g} +/- {t2_err:.2g} / {w2:.4g}")
-    print(f"Dip separation        : {dt:.6g} time units")
-    print("-" * 60)
-    print(f"Known spacing         : {dnu/1e9:.4f} GHz "
-          f"(+/- {dnu_unc/1e9:.3f} GHz from 3-decimal nm rounding)")
-    print(f"Scale                 : {rate/1e9:.6g} GHz per time unit")
-    print(f"Total scan span       : {span_hz/1e9:.3f} GHz  "
-          f"({(lam_axis.max()-lam_axis.min())*1e3:.3f} pm)")
-    print(f"Mean line FWHM        : {(w1 + w2) * rate / 1e6:.1f} MHz")
-    print(f"Wavelength window     : {lam_axis.min():.4f} .. {lam_axis.max():.4f} nm")
-    print("=" * 60)
-    print("NOTE: assumes a linear frequency sweep; spacing uncertainty is set by the\n"
-          "precision of the two line wavelengths.")
+    # Plots
+    figs = [plot_diagnostic(r, out_dir) for r in results]
+    figs += plot_combined(results, out_dir)
+    print(f"\nSaved results and plots to {out_dir.resolve()}")
+    if SHOW_PLOTS:
+        plt.show()
 
-    pd.DataFrame({"time": t, "signal_raw": v_raw, "dark": dark,
-                  "signal_dark_subtracted": v,
-                  "freq_rel_GHz": rel_ghz, "wavelength_nm": lam_axis}
-                 ).to_csv(args.out, index=False)
-    print(f"Saved calibrated data -> {args.out}")
 
-    if args.plot:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        fig, ax = plt.subplots(2, 1, figsize=(9, 7))
-        ax[0].plot(t, v_raw, ".", ms=2, color="0.6", label="raw")
-        if dark_path:
-            ax[0].plot(t, dark, "-", color="tab:green", lw=1, label="dark")
-        ax[0].plot(t, v, ".", ms=2, label="dark-subtracted")
-        ax[0].plot(t, model(t, *p), "r-", label="fit")
-        for tc in (t1, t2):
-            ax[0].axvline(tc, color="k", ls=":")
-        ax[0].set_xlabel("time"); ax[0].set_ylabel("signal"); ax[0].legend()
-        ax[1].plot(rel_ghz, v, ".", ms=2)
-        ax[1].set_xlabel(f"relative frequency from {lam_ref:.3f} nm line (GHz)")
-        ax[1].set_ylabel("signal (dark-subtracted)")
-        ax[1].set_title(f"Span = {span_hz/1e9:.2f} GHz")
-        fig.tight_layout()
-        fig.savefig("calibrated_scan.png", dpi=150)
-        print("Saved plot -> calibrated_scan.png")
-
+# -----------------------------------------------------------------------------
+# NOTES / THINGS TO CHECK BEFORE TRUSTING THE NUMBERS
+# -----------------------------------------------------------------------------
+# 1. DARK LEVEL. Biggest error source. Block the beam, record CH1 with identical
+#    scope settings, and set DARK_FILE. Look at the diagnostic plot: baseline I0
+#    must be well above zero everywhere.
+# 2. SCAN SPAN. Peak alpha does not depend on it, but FWHM, integrated alpha and
+#    the width of each line on the x-axis do. Calibrate it, e.g. by scanning two
+#    lines with known OSA wavelengths.
+# 3. LINEAR SCAN. The time->wavelength mapping assumes a linear ramp (your CH2
+#    in the first file was linear). If you see a triangle ramp, use only one
+#    slope of it in the scope window.
+# 4. THE SPIKE at the bottom of the dip is removed by the median filter. If it
+#    is a real feature (e.g. a spectral hole or echo signal), analyze it
+#    separately from the raw CH1 data; this script treats it as noise.
+# 5. "ECHO" IN THE FILE NAME. If CH1 is a photon-echo pulse rather than
+#    transmitted power, -ln(T)/L does not apply. Your example trace looks like
+#    plain transmission, which is what this script assumes.
+# 6. Very deep dips (T below MIN_T) are clipped, so alpha saturates at
+#    -ln(MIN_T)/L. Thin the sample, detune, or add more optical power if you hit it.
+# 8. AC WORKAROUND LIMITS. I0_ABS_V assumes the anchor region is truly
+#    unabsorbed, laser power is the same in the DC and AC measurements, and the
+#    AC high-pass droop (a few % over 2 ms) is negligible. Deep dips (small T)
+#    are very sensitive to errors in I0_ABS_V. Retake in DC coupling when you can.
+# 7. Alpha from -ln(T)/L ignores surface reflection losses. If they matter,
+#    divide I0 by the same reflections (they cancel only if the reference
+#    trace goes through the same surfaces).
+# -----------------------------------------------------------------------------
 
 if __name__ == "__main__":
     main()
