@@ -2,19 +2,13 @@
 """
 Laser span calibration from two absorption lines (scope capture in Excel).
 
-Reads an oscilloscope Excel export (time + absorption signal), finds the two
-absorption dips (default: 1528.207 nm and 1528.217 nm in YVO4), fits them,
+Reads the frequency-reference scope trace (laser scanned across two absorption
+lines in YVO4), subtracts the dark trace (beam blocked), fits the two dips,
 and uses their known spacing as a frequency ruler to convert the time axis
 into relative frequency (GHz) and wavelength (nm).
 
-Assumption: the laser frequency is linear in time over the scan. If the ramp
-is nonlinear (piezo hysteresis, etc.), two points cannot reveal that. Use a
-third reference (etalon / wavemeter) to check.
-
-Usage:
-    python laser_span_calibration.py scope.xlsx
-    python laser_span_calibration.py scope.xlsx --time-col 0 --sig-col 1 --plot
-    python laser_span_calibration.py scope.xlsx --shape gaussian --first-dip long
+Assumption: laser frequency is linear in time over the scan. Two points cannot
+reveal nonlinearity; use a third reference (etalon / wavemeter) to check.
 
 Requires: numpy pandas scipy openpyxl matplotlib
 """
@@ -26,6 +20,37 @@ import pandas as pd
 from scipy.optimize import curve_fit
 from scipy.signal import find_peaks, savgol_filter
 
+# =============================================================================
+#                         >>>  USER SETTINGS  <<<
+#            Edit this block, or override with command-line options.
+# =============================================================================
+
+# --- 1) FREQUENCY REFERENCE FILE -------------------------------------------
+#     Excel file of the scope capture with the laser scanning across the
+#     two absorption lines (beam ON, through the YVO4 crystal).
+REFERENCE_FILE = "frequency_reference.xlsx"
+
+# --- 2) DARK TRACE FILE ------------------------------------------------------
+#     Excel file captured with the BEAM BLOCKED, same scope settings
+#     (timebase, vertical scale, trigger) as the reference file.
+#     Set to None to skip dark subtraction.
+DARK_FILE = "dark_trace.xlsx"
+
+# --- Excel layout (0-based column numbers; same layout used for both files) ---
+SHEET = 0            # sheet index or name
+TIME_COL = 0         # column with time
+SIGNAL_COL = 1       # column with detector signal
+
+# --- Known absorption lines ----------------------------------------------------
+LINE_WAVELENGTHS_NM = (1528.207, 1528.217)
+
+# --- Fit options -----------------------------------------------------------------
+LINE_SHAPE = "lorentzian"   # "lorentzian" or "gaussian"
+FIRST_DIP = "short"         # which wavelength appears FIRST in time: "short" or "long"
+                            # "short" = 1528.207 nm line first (wavelength rising)
+
+# =============================================================================
+
 C = 299_792_458.0  # m/s
 
 
@@ -33,22 +58,42 @@ C = 299_792_458.0  # m/s
 # Loading
 # ----------------------------------------------------------------------------
 def load_scope_excel(path, sheet, time_col, sig_col):
-    """Read the sheet with no header assumptions; keep only numeric rows.
-    Scope exports often have metadata rows on top, so these are skipped."""
-    df = pd.read_excel(path, sheet_name=sheet, header=None)
-    sub = df.iloc[:, [time_col, sig_col]].apply(pd.to_numeric, errors="coerce")
-    sub = sub.dropna()
+    """Read sheet with no header assumptions; keep only numeric rows
+    (scope exports often have metadata rows on top)."""
+    try:
+        df = pd.read_excel(path, sheet_name=sheet, header=None)
+    except FileNotFoundError:
+        sys.exit(f"File not found: {path}\n"
+                 f"Set REFERENCE_FILE / DARK_FILE at the top of the script "
+                 f"or pass the paths on the command line.")
+    sub = df.iloc[:, [time_col, sig_col]].apply(pd.to_numeric, errors="coerce").dropna()
     if len(sub) < 50:
-        sys.exit(f"Only {len(sub)} numeric rows found in columns "
-                 f"{time_col},{sig_col}. Check --time-col / --sig-col / --sheet.")
+        sys.exit(f"{path}: only {len(sub)} numeric rows found in columns "
+                 f"{time_col},{sig_col}. Check column / sheet settings.")
     t = sub.iloc[:, 0].to_numpy(float)
     v = sub.iloc[:, 1].to_numpy(float)
     order = np.argsort(t)
     return t[order], v[order]
 
 
+def subtract_dark(t, v, dark_path, sheet, time_col, sig_col):
+    """Subtract the beam-blocked trace, interpolated onto the reference time axis."""
+    td, vd = load_scope_excel(dark_path, sheet, time_col, sig_col)
+    if td.min() > t.min() or td.max() < t.max():
+        print(f"WARNING: dark trace time range ({td.min():.6g}..{td.max():.6g}) does "
+              f"not fully cover the reference ({t.min():.6g}..{t.max():.6g}); "
+              f"edge values are held constant.")
+    dark = np.interp(t, td, vd)
+    print(f"Dark trace            : mean {vd.mean():.5g}, std {vd.std():.3g} "
+          f"({len(td)} pts) from {dark_path}")
+    if abs(vd.mean()) > 0.5 * np.ptp(v):
+        print("WARNING: dark level is large compared with the signal swing. "
+              "Check that the same scope settings were used for both captures.")
+    return v - dark, dark
+
+
 # ----------------------------------------------------------------------------
-# Line models: baseline (linear) minus dips
+# Line models: linear baseline minus two dips
 # ----------------------------------------------------------------------------
 def lorentz(t, a, t0, w):
     return a * w**2 / ((t - t0) ** 2 + w**2)       # w = HWHM
@@ -67,15 +112,12 @@ def make_model(shape):
     return model
 
 
-# ----------------------------------------------------------------------------
-# Dip finding and fitting
-# ----------------------------------------------------------------------------
 def find_two_dips(t, v):
     n = len(v)
-    win = max(5, (n // 200) | 1)           # odd smoothing window
+    win = max(5, (n // 200) | 1)
     vs = savgol_filter(v, win, 2)
     base = np.polyval(np.polyfit(t, vs, 1), t)
-    depth = base - vs                       # positive where absorbing
+    depth = base - vs
     peaks, props = find_peaks(depth, prominence=0.05 * np.ptp(depth))
     if len(peaks) < 2:
         sys.exit("Could not find two absorption dips. Check the data, "
@@ -95,64 +137,64 @@ def fit_lines(t, v, shape):
     hi = [np.inf, np.inf, np.inf, t.max(), np.ptp(t), np.inf, t.max(), np.ptp(t)]
     model = make_model(shape)
     popt, pcov = curve_fit(model, t, v, p0=p0, bounds=(lo, hi), maxfev=20000)
-    perr = np.sqrt(np.diag(pcov))
-    return model, popt, perr
+    return model, popt, np.sqrt(np.diag(pcov))
 
 
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("xlsx", help="oscilloscope Excel file")
-    ap.add_argument("--sheet", default=0, help="sheet name or index (default 0)")
-    ap.add_argument("--time-col", type=int, default=0, help="time column index (0-based)")
-    ap.add_argument("--sig-col", type=int, default=1, help="signal column index (0-based)")
-    ap.add_argument("--lines", type=float, nargs=2, default=[1528.207, 1528.217],
-                    metavar=("NM1", "NM2"), help="known line wavelengths in nm")
-    ap.add_argument("--shape", choices=["lorentzian", "gaussian"], default="lorentzian",
-                    help="line shape (crystals at low T are often Lorentzian; "
-                         "Doppler/inhomogeneous broadening tends Gaussian)")
-    ap.add_argument("--first-dip", choices=["short", "long"], default="short",
-                    help="which wavelength appears FIRST in time. 'short' = the 1528.207 nm "
-                         "line comes first (laser wavelength increasing with time)")
+    ap = argparse.ArgumentParser(description="Laser span calibration. Defaults come "
+                                 "from the USER SETTINGS block at the top of the script.")
+    ap.add_argument("reference", nargs="?", default=REFERENCE_FILE,
+                    help=f"frequency reference Excel file (default: {REFERENCE_FILE})")
+    ap.add_argument("--dark", default=DARK_FILE,
+                    help="dark trace (beam blocked) Excel file; use 'none' to skip")
+    ap.add_argument("--sheet", default=SHEET)
+    ap.add_argument("--time-col", type=int, default=TIME_COL)
+    ap.add_argument("--sig-col", type=int, default=SIGNAL_COL)
+    ap.add_argument("--lines", type=float, nargs=2, default=list(LINE_WAVELENGTHS_NM),
+                    metavar=("NM1", "NM2"))
+    ap.add_argument("--shape", choices=["lorentzian", "gaussian"], default=LINE_SHAPE)
+    ap.add_argument("--first-dip", choices=["short", "long"], default=FIRST_DIP)
     ap.add_argument("--plot", action="store_true", help="save a plot PNG")
-    ap.add_argument("--out", default="calibrated_scan.csv", help="output CSV")
+    ap.add_argument("--out", default="calibrated_scan.csv")
     args = ap.parse_args()
 
     sheet = int(args.sheet) if str(args.sheet).isdigit() else args.sheet
-    t, v = load_scope_excel(args.xlsx, sheet, args.time_col, args.sig_col)
+    dark_path = None if (args.dark is None or str(args.dark).lower() == "none") else args.dark
+
+    t, v_raw = load_scope_excel(args.reference, sheet, args.time_col, args.sig_col)
+    print("=" * 60)
+    print(f"Reference file        : {args.reference}")
+    if dark_path:
+        v, dark = subtract_dark(t, v_raw, dark_path, sheet, args.time_col, args.sig_col)
+    else:
+        print("Dark trace            : none (no subtraction)")
+        v, dark = v_raw, np.zeros_like(v_raw)
+
     model, p, e = fit_lines(t, v, args.shape)
     _, _, a1, t1, w1, a2, t2, w2 = p
     t1_err, t2_err = e[3], e[6]
 
-    # --- known spacing of the two lines ---
-    lam_s, lam_l = sorted(args.lines)                       # nm
-    nu_s, nu_l = C / (lam_s * 1e-9), C / (lam_l * 1e-9)     # Hz
-    dnu = nu_s - nu_l                                       # Hz, > 0
-    # worst-case error if each wavelength is only good to +/- half the last digit
-    lam_res = 0.5e-3                                        # nm
-    dnu_unc = C * (lam_res * 1e-9) * np.sqrt(2) / ((lam_s * 1e-9) ** 2)
+    lam_s, lam_l = sorted(args.lines)
+    nu_s, nu_l = C / (lam_s * 1e-9), C / (lam_l * 1e-9)
+    dnu = nu_s - nu_l
+    dnu_unc = C * (0.5e-3 * 1e-9) * np.sqrt(2) / ((lam_s * 1e-9) ** 2)
 
     dt = abs(t2 - t1)
-    rate = dnu / dt                                         # Hz per time unit
+    rate = dnu / dt
     span_hz = rate * np.ptp(t)
 
-    # frequency axis: zero at the first dip in time; sign follows scan direction
     if args.first_dip == "short":
-        # line1(short) first; frequency DEcreases with time (wavelength increases)
-        sign = -1.0
-        lam_ref, nu_ref = lam_s, nu_s
+        sign, lam_ref, nu_ref = -1.0, lam_s, nu_s
     else:
-        sign = +1.0
-        lam_ref, nu_ref = lam_l, nu_l
+        sign, lam_ref, nu_ref = +1.0, lam_l, nu_l
     t_ref = min(t1, t2)
-    nu_axis = nu_ref + sign * rate * (t - t_ref)            # Hz absolute
-    lam_axis = C / nu_axis * 1e9                            # nm
+    nu_axis = nu_ref + sign * rate * (t - t_ref)
+    lam_axis = C / nu_axis * 1e9
     rel_ghz = (nu_axis - nu_ref) / 1e9
 
-    print("=" * 60)
     print(f"Points loaded         : {len(t)}")
     print(f"Time range            : {t.min():.6g} .. {t.max():.6g}  (span {np.ptp(t):.6g})")
     print(f"Line shape            : {args.shape}")
@@ -165,17 +207,16 @@ def main():
     print(f"Scale                 : {rate/1e9:.6g} GHz per time unit")
     print(f"Total scan span       : {span_hz/1e9:.3f} GHz  "
           f"({(lam_axis.max()-lam_axis.min())*1e3:.3f} pm)")
-    fwhm_ghz = 2 * (w1 + w2) / 2 * rate / 1e9
-    print(f"Mean line FWHM        : {fwhm_ghz*1e3:.1f} MHz")
+    print(f"Mean line FWHM        : {(w1 + w2) * rate / 1e6:.1f} MHz")
     print(f"Wavelength window     : {lam_axis.min():.4f} .. {lam_axis.max():.4f} nm")
     print("=" * 60)
-    print("NOTE: assumes a linear frequency sweep. Spacing uncertainty is set by how\n"
-          "precisely the two line wavelengths are known; use measured line positions\n"
-          "(more decimals / GHz values) if you have them.")
+    print("NOTE: assumes a linear frequency sweep; spacing uncertainty is set by the\n"
+          "precision of the two line wavelengths.")
 
-    out = pd.DataFrame({"time": t, "signal": v,
-                        "freq_rel_GHz": rel_ghz, "wavelength_nm": lam_axis})
-    out.to_csv(args.out, index=False)
+    pd.DataFrame({"time": t, "signal_raw": v_raw, "dark": dark,
+                  "signal_dark_subtracted": v,
+                  "freq_rel_GHz": rel_ghz, "wavelength_nm": lam_axis}
+                 ).to_csv(args.out, index=False)
     print(f"Saved calibrated data -> {args.out}")
 
     if args.plot:
@@ -183,14 +224,17 @@ def main():
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         fig, ax = plt.subplots(2, 1, figsize=(9, 7))
-        ax[0].plot(t, v, ".", ms=2, label="data")
+        ax[0].plot(t, v_raw, ".", ms=2, color="0.6", label="raw")
+        if dark_path:
+            ax[0].plot(t, dark, "-", color="tab:green", lw=1, label="dark")
+        ax[0].plot(t, v, ".", ms=2, label="dark-subtracted")
         ax[0].plot(t, model(t, *p), "r-", label="fit")
         for tc in (t1, t2):
             ax[0].axvline(tc, color="k", ls=":")
         ax[0].set_xlabel("time"); ax[0].set_ylabel("signal"); ax[0].legend()
         ax[1].plot(rel_ghz, v, ".", ms=2)
         ax[1].set_xlabel(f"relative frequency from {lam_ref:.3f} nm line (GHz)")
-        ax[1].set_ylabel("signal")
+        ax[1].set_ylabel("signal (dark-subtracted)")
         ax[1].set_title(f"Span = {span_hz/1e9:.2f} GHz")
         fig.tight_layout()
         fig.savefig("calibrated_scan.png", dpi=150)
