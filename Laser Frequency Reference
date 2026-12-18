@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""
+Laser span calibration from two absorption lines (scope capture in Excel).
+
+Reads an oscilloscope Excel export (time + absorption signal), finds the two
+absorption dips (default: 1528.207 nm and 1528.217 nm in YVO4), fits them,
+and uses their known spacing as a frequency ruler to convert the time axis
+into relative frequency (GHz) and wavelength (nm).
+
+Assumption: the laser frequency is linear in time over the scan. If the ramp
+is nonlinear (piezo hysteresis, etc.), two points cannot reveal that. Use a
+third reference (etalon / wavemeter) to check.
+
+Usage:
+    python laser_span_calibration.py scope.xlsx
+    python laser_span_calibration.py scope.xlsx --time-col 0 --sig-col 1 --plot
+    python laser_span_calibration.py scope.xlsx --shape gaussian --first-dip long
+
+Requires: numpy pandas scipy openpyxl matplotlib
+"""
+import argparse
+import sys
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import curve_fit
+from scipy.signal import find_peaks, savgol_filter
+
+C = 299_792_458.0  # m/s
+
+
+# ----------------------------------------------------------------------------
+# Loading
+# ----------------------------------------------------------------------------
+def load_scope_excel(path, sheet, time_col, sig_col):
+    """Read the sheet with no header assumptions; keep only numeric rows.
+    Scope exports often have metadata rows on top, so these are skipped."""
+    df = pd.read_excel(path, sheet_name=sheet, header=None)
+    sub = df.iloc[:, [time_col, sig_col]].apply(pd.to_numeric, errors="coerce")
+    sub = sub.dropna()
+    if len(sub) < 50:
+        sys.exit(f"Only {len(sub)} numeric rows found in columns "
+                 f"{time_col},{sig_col}. Check --time-col / --sig-col / --sheet.")
+    t = sub.iloc[:, 0].to_numpy(float)
+    v = sub.iloc[:, 1].to_numpy(float)
+    order = np.argsort(t)
+    return t[order], v[order]
+
+
+# ----------------------------------------------------------------------------
+# Line models: baseline (linear) minus dips
+# ----------------------------------------------------------------------------
+def lorentz(t, a, t0, w):
+    return a * w**2 / ((t - t0) ** 2 + w**2)       # w = HWHM
+
+
+def gauss(t, a, t0, w):
+    return a * np.exp(-((t - t0) ** 2) / (2 * (w / 1.17741) ** 2))  # w = HWHM
+
+
+def make_model(shape):
+    f = lorentz if shape == "lorentzian" else gauss
+
+    def model(t, b0, b1, a1, t1, w1, a2, t2, w2):
+        return b0 + b1 * (t - t.mean()) - f(t, a1, t1, w1) - f(t, a2, t2, w2)
+
+    return model
+
+
+# ----------------------------------------------------------------------------
+# Dip finding and fitting
+# ----------------------------------------------------------------------------
+def find_two_dips(t, v):
+    n = len(v)
+    win = max(5, (n // 200) | 1)           # odd smoothing window
+    vs = savgol_filter(v, win, 2)
+    base = np.polyval(np.polyfit(t, vs, 1), t)
+    depth = base - vs                       # positive where absorbing
+    peaks, props = find_peaks(depth, prominence=0.05 * np.ptp(depth))
+    if len(peaks) < 2:
+        sys.exit("Could not find two absorption dips. Check the data, "
+                 "or lower the prominence threshold in find_two_dips().")
+    best = peaks[np.argsort(props["prominences"])[-2:]]
+    return np.sort(best), vs, depth
+
+
+def fit_lines(t, v, shape):
+    idx, vs, depth = find_two_dips(t, v)
+    sep = t[idx[1]] - t[idx[0]]
+    w0 = max(sep / 10, np.median(np.diff(t)) * 3)
+    p0 = [np.median(v), 0.0,
+          depth[idx[0]], t[idx[0]], w0,
+          depth[idx[1]], t[idx[1]], w0]
+    lo = [-np.inf, -np.inf, 0, t.min(), 0, 0, t.min(), 0]
+    hi = [np.inf, np.inf, np.inf, t.max(), np.ptp(t), np.inf, t.max(), np.ptp(t)]
+    model = make_model(shape)
+    popt, pcov = curve_fit(model, t, v, p0=p0, bounds=(lo, hi), maxfev=20000)
+    perr = np.sqrt(np.diag(pcov))
+    return model, popt, perr
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("xlsx", help="oscilloscope Excel file")
+    ap.add_argument("--sheet", default=0, help="sheet name or index (default 0)")
+    ap.add_argument("--time-col", type=int, default=0, help="time column index (0-based)")
+    ap.add_argument("--sig-col", type=int, default=1, help="signal column index (0-based)")
+    ap.add_argument("--lines", type=float, nargs=2, default=[1528.207, 1528.217],
+                    metavar=("NM1", "NM2"), help="known line wavelengths in nm")
+    ap.add_argument("--shape", choices=["lorentzian", "gaussian"], default="lorentzian",
+                    help="line shape (crystals at low T are often Lorentzian; "
+                         "Doppler/inhomogeneous broadening tends Gaussian)")
+    ap.add_argument("--first-dip", choices=["short", "long"], default="short",
+                    help="which wavelength appears FIRST in time. 'short' = the 1528.207 nm "
+                         "line comes first (laser wavelength increasing with time)")
+    ap.add_argument("--plot", action="store_true", help="save a plot PNG")
+    ap.add_argument("--out", default="calibrated_scan.csv", help="output CSV")
+    args = ap.parse_args()
+
+    sheet = int(args.sheet) if str(args.sheet).isdigit() else args.sheet
+    t, v = load_scope_excel(args.xlsx, sheet, args.time_col, args.sig_col)
+    model, p, e = fit_lines(t, v, args.shape)
+    _, _, a1, t1, w1, a2, t2, w2 = p
+    t1_err, t2_err = e[3], e[6]
+
+    # --- known spacing of the two lines ---
+    lam_s, lam_l = sorted(args.lines)                       # nm
+    nu_s, nu_l = C / (lam_s * 1e-9), C / (lam_l * 1e-9)     # Hz
+    dnu = nu_s - nu_l                                       # Hz, > 0
+    # worst-case error if each wavelength is only good to +/- half the last digit
+    lam_res = 0.5e-3                                        # nm
+    dnu_unc = C * (lam_res * 1e-9) * np.sqrt(2) / ((lam_s * 1e-9) ** 2)
+
+    dt = abs(t2 - t1)
+    rate = dnu / dt                                         # Hz per time unit
+    span_hz = rate * np.ptp(t)
+
+    # frequency axis: zero at the first dip in time; sign follows scan direction
+    if args.first_dip == "short":
+        # line1(short) first; frequency DEcreases with time (wavelength increases)
+        sign = -1.0
+        lam_ref, nu_ref = lam_s, nu_s
+    else:
+        sign = +1.0
+        lam_ref, nu_ref = lam_l, nu_l
+    t_ref = min(t1, t2)
+    nu_axis = nu_ref + sign * rate * (t - t_ref)            # Hz absolute
+    lam_axis = C / nu_axis * 1e9                            # nm
+    rel_ghz = (nu_axis - nu_ref) / 1e9
+
+    print("=" * 60)
+    print(f"Points loaded         : {len(t)}")
+    print(f"Time range            : {t.min():.6g} .. {t.max():.6g}  (span {np.ptp(t):.6g})")
+    print(f"Line shape            : {args.shape}")
+    print(f"Dip 1 centre / HWHM   : {t1:.6g} +/- {t1_err:.2g} / {w1:.4g}")
+    print(f"Dip 2 centre / HWHM   : {t2:.6g} +/- {t2_err:.2g} / {w2:.4g}")
+    print(f"Dip separation        : {dt:.6g} time units")
+    print("-" * 60)
+    print(f"Known spacing         : {dnu/1e9:.4f} GHz "
+          f"(+/- {dnu_unc/1e9:.3f} GHz from 3-decimal nm rounding)")
+    print(f"Scale                 : {rate/1e9:.6g} GHz per time unit")
+    print(f"Total scan span       : {span_hz/1e9:.3f} GHz  "
+          f"({(lam_axis.max()-lam_axis.min())*1e3:.3f} pm)")
+    fwhm_ghz = 2 * (w1 + w2) / 2 * rate / 1e9
+    print(f"Mean line FWHM        : {fwhm_ghz*1e3:.1f} MHz")
+    print(f"Wavelength window     : {lam_axis.min():.4f} .. {lam_axis.max():.4f} nm")
+    print("=" * 60)
+    print("NOTE: assumes a linear frequency sweep. Spacing uncertainty is set by how\n"
+          "precisely the two line wavelengths are known; use measured line positions\n"
+          "(more decimals / GHz values) if you have them.")
+
+    out = pd.DataFrame({"time": t, "signal": v,
+                        "freq_rel_GHz": rel_ghz, "wavelength_nm": lam_axis})
+    out.to_csv(args.out, index=False)
+    print(f"Saved calibrated data -> {args.out}")
+
+    if args.plot:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(2, 1, figsize=(9, 7))
+        ax[0].plot(t, v, ".", ms=2, label="data")
+        ax[0].plot(t, model(t, *p), "r-", label="fit")
+        for tc in (t1, t2):
+            ax[0].axvline(tc, color="k", ls=":")
+        ax[0].set_xlabel("time"); ax[0].set_ylabel("signal"); ax[0].legend()
+        ax[1].plot(rel_ghz, v, ".", ms=2)
+        ax[1].set_xlabel(f"relative frequency from {lam_ref:.3f} nm line (GHz)")
+        ax[1].set_ylabel("signal")
+        ax[1].set_title(f"Span = {span_hz/1e9:.2f} GHz")
+        fig.tight_layout()
+        fig.savefig("calibrated_scan.png", dpi=150)
+        print("Saved plot -> calibrated_scan.png")
+
+
+if __name__ == "__main__":
+    main()
